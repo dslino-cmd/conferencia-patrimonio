@@ -4,3 +4,4 @@ pandas>=2.0.0
 pyzbar>=0.1.9
 pillow>=10.0.0
 pytesseract>=0.3.10
+fpdf2>=2.7.9
