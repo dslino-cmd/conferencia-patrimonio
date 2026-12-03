@@ -421,7 +421,7 @@ st.markdown("""
     <div class="tre-title-group">
         <span class="tre-org">Tribunal Regional Eleitoral do Paraná • TRE/PR</span>
         <h1 class="tre-app-title">Conferência de Patrimônio</h1>
-        <span class="tre-sub">128ª Zona Eleitoral • Alto Piquiri/PR • U.G. 070019</span>
+        <span class="tre-sub">128ª Zona Eleitoral • Alto Piquiri/PR • >
     </div>
 </div>
 """, unsafe_allow_html=True)
