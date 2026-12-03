@@ -4,8 +4,9 @@ import pandas as pd
 import sqlite3
 import re
 from datetime import datetime
-from PIL import Image
+from PIL import Image, ImageOps, ImageEnhance
 from pyzbar.pyzbar import decode
+import pytesseract
 
 # Configuração da página otimizada para celular
 st.set_page_config(
@@ -15,7 +16,7 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
-# CSS customizado para melhorar a experiência mobile (botões grandes e cards visíveis)
+# CSS customizado para botões grandes e visualização clara no celular
 st.markdown("""
 <style>
     .metric-card {
@@ -68,10 +69,8 @@ def init_db():
 def salvar_bens(lista_bens):
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
-    # Limpa base anterior ao carregar novo relatório
     c.execute("DELETE FROM bens")
     for bem in lista_bens:
-        # Cria versão numérica pura para facilitar busca pelos últimos dígitos
         pat_limpo = re.sub(r'\D', '', bem['patrimonio'])
         c.execute('''
             INSERT OR REPLACE INTO bens (item_num, patrimonio, patrimonio_num, descricao, localizacao, conferido, data_conferencia)
@@ -114,23 +113,14 @@ def marcar_conferido_direto(patrimonio):
 # --- LEITOR DE PDF ---
 def extrair_dados_pdf(arquivo_pdf):
     bens_extraidos = []
-    # Regex para capturar o padrão do relatório TRE/PR:
-    # Ex: "1 R00831045 BOTIJAO..." ou "10 00024439 CADEIRA..."
-    padrao_inicio_item = re.compile(r'^(\d{1,4})\s+([R]?\d{6,10})\s+(.*)', re.DOTALL)
-    
-    texto_completo = ""
     with pdfplumber.open(arquivo_pdf) as pdf:
         for page in pdf.pages:
-            # Extrai tabelas se disponível, ou texto estruturado
             tables = page.extract_tables()
             if tables:
                 for table in tables:
                     for row in table:
-                        # Filtra linhas válidas da tabela
                         row_clean = [cell.strip().replace('\n', ' ') if cell else '' for cell in row]
-                        # Verifica se a primeira coluna é número de item e a segunda é patrimônio
                         if len(row_clean) >= 6 and row_clean[0].isdigit() and re.match(r'^[R]?\d{5,10}$', row_clean[1]):
-                            # Caso células tenham múltiplos itens agrupados (comum no JasperReports)
                             itens = row_clean[0].split()
                             pats = row_clean[1].split()
                             
@@ -142,7 +132,6 @@ def extrair_dados_pdf(arquivo_pdf):
                                     'localizacao': row_clean[5] if len(row_clean) > 5 else ''
                                 })
                             else:
-                                # Fallback para linhas agrupadas na mesma célula
                                 desc_geral = row_clean[3]
                                 loc_geral = row_clean[5] if len(row_clean) > 5 else ''
                                 for idx, p in enumerate(pats):
@@ -154,7 +143,6 @@ def extrair_dados_pdf(arquivo_pdf):
                                         'localizacao': loc_geral
                                     })
 
-    # Fallback via texto puro caso a extração por grade falhe em algum layout
     if not bens_extraidos:
         with pdfplumber.open(arquivo_pdf) as pdf:
             for page in pdf.pages:
@@ -176,7 +164,6 @@ def extrair_dados_pdf(arquivo_pdf):
                 if bem_atual:
                     bens_extraidos.append(bem_atual)
 
-    # Remove duplicatas mantendo a ordem
     vistos = set()
     unicos = []
     for b in bens_extraidos:
@@ -186,13 +173,61 @@ def extrair_dados_pdf(arquivo_pdf):
             
     return unicos
 
+# --- PROCESSAMENTO DE IMAGEM (CÓDIGO DE BARRAS + OCR DE NÚMEROS) ---
+def analisar_imagem_plaqueta(imagem_pil, df_bens):
+    resultado = {
+        "barcode": None,
+        "ocr_candidatos": [],
+        "match_automatico": None
+    }
+
+    # 1. Tenta ler Código de Barras primeiro
+    codigos = decode(imagem_pil)
+    if codigos:
+        codigo_bruto = codigos[0].data.decode('utf-8').strip().upper()
+        resultado["barcode"] = codigo_bruto
+        resultado["match_automatico"] = codigo_bruto
+        return resultado
+
+    # 2. Se não achou código de barras, aplica OCR para ler números impressos
+    # Converte para escala de cinza e aumenta contraste para melhorar leitura da plaqueta
+    img_gray = ImageOps.grayscale(imagem_pil)
+    img_contrast = ImageEnhance.Contrast(img_gray).enhance(2.0)
+
+    # Restringe o OCR apenas para dígitos e a letra 'R' (padrão TRE/PR como R00831045)
+    config_ocr = r'--oem 3 --psm 6 -c tessedit_char_whitelist=R0123456789'
+    texto_ocr = pytesseract.image_to_string(img_contrast, config=config_ocr)
+
+    # Extrai sequências de 4 a 10 caracteres (ex: R00831045, 00094842 ou últimos dígitos)
+    candidatos = re.findall(r'[R]?\d{4,10}', texto_ocr.upper())
+    # Remove duplicados mantendo ordem
+    candidatos_unicos = list(dict.fromkeys(candidatos))
+    resultado["ocr_candidatos"] = candidatos_unicos
+
+    # Verifica se algum número lido na foto bate exatamente com algum patrimônio do PDF
+    patrimonios_cadastrados = set(df_bens['patrimonio'].str.upper())
+    for cand in candidatos_unicos:
+        if cand in patrimonios_cadastrados:
+            resultado["match_automatico"] = cand
+            break
+        # Testa também completando zeros à esquerda até 8 dígitos (ex: 94842 -> 00094842)
+        cand_zeros = cand.zfill(8)
+        if cand_zeros in patrimonios_cadastrados:
+            resultado["match_automatico"] = cand_zeros
+            break
+
+    return resultado
+
 # --- INICIALIZAÇÃO ---
 init_db()
 df_bens = carregar_dados()
 
+if "filtro_selecionado_ocr" not in st.session_state:
+    st.session_state.filtro_selecionado_ocr = ""
+
 st.title("📋 Conferência de Patrimônio")
 
-# --- MENU LATERAL / UPLOAD DE PDF ---
+# --- MENU DE UPLOAD E EXPORTAÇÃO ---
 with st.expander("📂 Carregar / Trocar Relatório PDF", expanded=(len(df_bens) == 0)):
     uploaded_file = st.file_uploader("Selecione o relatório patrimonial (PDF)", type=["pdf"])
     if uploaded_file is not None:
@@ -201,6 +236,7 @@ with st.expander("📂 Carregar / Trocar Relatório PDF", expanded=(len(df_bens)
                 dados = extrair_dados_pdf(uploaded_file)
                 if dados:
                     salvar_bens(dados)
+                    st.session_state.filtro_selecionado_ocr = ""
                     st.success(f"{len(dados)} bens importados com sucesso!")
                     st.rerun()
                 else:
@@ -219,7 +255,7 @@ if len(df_bens) == 0:
     st.info("👆 Faça o upload do arquivo PDF acima para iniciar a conferência.")
     st.stop()
 
-# --- CONTADORES EM TEMPO REAL (SEMPRE VISÍVEIS NO TOPO) ---
+# --- CONTADORES EM TEMPO REAL ---
 total_itens = len(df_bens)
 conferidos = int(df_bens['conferido'].sum())
 faltam = total_itens - conferidos
@@ -253,24 +289,37 @@ st.caption(f"Progresso geral: **{percentual:.1f}%** concluído")
 
 st.divider()
 
-# --- ÁREA DE BUSCA E LEITURA DE CÓDIGO DE BARRAS ---
-tab_busca, tab_camera = st.tabs(["🔎 Digitar Patrimônio", "📷 Ler Código de Barras"])
+# --- ÁREA DE BUSCA (DIGITAÇÃO + CÂMERA BARCODE / NÚMEROS OCR) ---
+tab_busca, tab_camera = st.tabs(["🔎 Digitar Patrimônio", "📷 Foto (Código ou Números)"])
 
 codigo_lido_camera = None
 
 with tab_camera:
-    st.write("Aponte a câmera para a etiqueta de código de barras do patrimônio:")
-    foto_codigo = st.camera_input("Escanear etiqueta", label_visibility="collapsed")
+    st.write("Tire uma foto da plaqueta (lê **código de barras** ou **números impressos**):")
+    foto_codigo = st.camera_input("Fotografar etiqueta", label_visibility="collapsed")
     
     if foto_codigo is not None:
         img = Image.open(foto_codigo)
-        codigos = decode(img)
-        if codigos:
-            codigo_bruto = codigos[0].data.decode('utf-8').strip()
-            st.success(f"Código detectado: **{codigo_bruto}**")
-            codigo_lido_camera = codigo_bruto
+        with st.spinner("Analisando código de barras e números na imagem..."):
+            analise = analisar_imagem_plaqueta(img, df_bens)
+
+        if analise["barcode"]:
+            st.success(f"📊 Código de barras detectado: **{analise['barcode']}**")
+            codigo_lido_camera = analise["barcode"]
+        elif analise["match_automatico"]:
+            st.success(f"🔢 Número identificado na foto: **{analise['match_automatico']}**")
+            codigo_lido_camera = analise["match_automatico"]
+        elif analise["ocr_candidatos"]:
+            st.info("Números detectados na foto (toque no número correto para buscar):")
+            cols_ocr = st.columns(min(len(analise["ocr_candidatos"]), 3))
+            for idx, num_cand in enumerate(analise["ocr_candidatos"][:6]):
+                with cols_ocr[idx % 3]:
+                    if st.button(f"🔍 {num_cand}", key=f"ocr_btn_{idx}_{num_cand}"):
+                        st.session_state.filtro_selecionado_ocr = num_cand
+            if st.session_state.filtro_selecionado_ocr:
+                codigo_lido_camera = st.session_state.filtro_selecionado_ocr
         else:
-            st.warning("Nenhum código de barras nítido detectado. Tente aproximar mais ou melhorar a iluminação.")
+            st.warning("Não foi possível ler o código nem os números. Tente aproximar a câmera e focar bem na plaqueta.")
 
 with tab_busca:
     termo_busca = st.text_input(
@@ -278,8 +327,10 @@ with tab_busca:
         placeholder="Ex: 2608 ou R00831045",
         key="input_busca"
     ).strip().upper()
+    if termo_busca:
+        st.session_state.filtro_selecionado_ocr = ""
 
-# Define qual termo será usado no filtro (câmera tem prioridade se acabou de ler)
+# Define qual termo será usado no filtro
 filtro_ativo = codigo_lido_camera.upper() if codigo_lido_camera else termo_busca
 
 # Filtro de status
@@ -298,7 +349,6 @@ elif filtro_status == "Já Conferidos":
     df_filtrado = df_filtrado[df_filtrado['conferido'] == 1]
 
 if filtro_ativo:
-    # Remove zeros à esquerda caso a leitura de código de barras tenha formato diferente
     filtro_sem_zeros = filtro_ativo.lstrip('0')
     
     condicao = (
@@ -315,16 +365,16 @@ st.subheader(f"Itens encontrados ({len(df_filtrado)})")
 if len(df_filtrado) == 0:
     st.warning("Nenhum patrimônio encontrado com esse critério.")
 else:
-    # Se leu pela câmera e achou exatamente 1 item, oferece botão gigante de confirmação rápida
+    # Botão rápido de confirmação se a foto isolou exatamente 1 item
     if codigo_lido_camera and len(df_filtrado) == 1:
         item_unico = df_filtrado.iloc[0]
         if item_unico['conferido'] == 0:
             if st.button(f"✅ CONFIRMAR LEITURA: {item_unico['patrimonio']}", type="primary"):
                 marcar_conferido_direto(item_unico['patrimonio'])
+                st.session_state.filtro_selecionado_ocr = ""
                 st.toast(f"Patrimônio {item_unico['patrimonio']} conferido!")
                 st.rerun()
 
-    # Limita a exibição a 50 cards por vez para manter o celular rápido
     for _, row in df_filtrado.head(50).iterrows():
         status_icon = "✅" if row['conferido'] == 1 else "⏳"
         cor_borda = "#2ca02c" if row['conferido'] == 1 else "#ffa500"
